@@ -1092,6 +1092,9 @@
   const damageSmoke=new THREE.MeshBasicMaterial({color:'#494944',map:new THREE.CanvasTexture(smokeCanvas),transparent:true,opacity:.65,depthWrite:false});
   const smokeGeometry=new THREE.PlaneGeometry(1,1),damageFlameGeometry=new THREE.ConeGeometry(1,2,5);
   const damageFire=new THREE.MeshBasicMaterial({color:'#ff9d32',toneMapped:false});
+  const rotorBlurMat=new THREE.MeshBasicMaterial({color:0xb9cec5,transparent:true,opacity:.09,depthWrite:false,side:THREE.DoubleSide});
+  const sharedActorGeometries = new Set([boxGeometry, wheelGeometry, ringGeometry, selectionRingGeometry,
+    burstGeometry, smokeGeometry, damageFlameGeometry]);
   function damageEffectCeiling(u){
     // Depth testing cannot hide a plume that physically extends above the road.
     // Ground units on the deck and aircraft above it must keep their normal effects.
@@ -1167,6 +1170,25 @@
     fx.scars.dispose();fx.smoke.dispose();fx.smoke.material.dispose();fx.fire.material.dispose();fx.root.removeFromParent();u.damageVisual=null;
   }
 
+  function disposeActorGeometry(root) {
+    const disposed = new Set();
+    root.traverse(object => {
+      const geometry = object.geometry;
+      if (!geometry || sharedActorGeometries.has(geometry) || disposed.has(geometry)) return;
+      disposed.add(geometry);
+      geometry.dispose();
+    });
+  }
+  function removeActor(entity) {
+    releaseUnitDamage(entity);
+    entity.mesh.visible = false;
+    actors.remove(entity.mesh);
+    disposeActorGeometry(entity.mesh);
+    entity.label.remove();
+    entity.selectionFrame?.remove();
+    selected.delete(entity);
+  }
+
   // Distinct aircraft silhouettes are built from the same lightweight, team-colored parts.
   function buildAircraftModel(body,turret,kind,color,trim){
     const wing=(points,material,y)=>{
@@ -1200,7 +1222,7 @@
       rotor=new THREE.Group();rotor.position.set(0,1.37,-.1);body.add(rotor);
       cylinder(rotor,groundMat.steel,0,0,0,.22,.16,8);
       box(rotor,groundMat.rubber,0,.05,0,5.5,.06,.18);box(rotor,groundMat.rubber,0,.05,0,.18,.06,5.5);
-      const blur=mesh(new THREE.CircleGeometry(2.65,32),new THREE.MeshBasicMaterial({color:0xb9cec5,transparent:true,opacity:.09,depthWrite:false,side:THREE.DoubleSide}),rotor,0,.06,0);
+      const blur=mesh(new THREE.CircleGeometry(2.65,32),rotorBlurMat,rotor,0,.06,0);
       blur.rotation.x=-Math.PI/2;blur.castShadow=blur.receiveShadow=false;
       const tailRotor=new THREE.Group();tailRotor.position.set(.18,.82,-2.55);body.add(tailRotor);
       box(tailRotor,groundMat.rubber,0,0,0,.06,1.05,.09);box(tailRotor,groundMat.rubber,0,0,0,.06,.09,1.05);
@@ -1416,32 +1438,44 @@
     return null;
   }
   function resolveCollisions() {
+    const delta = new THREE.Vector3(), first = new THREE.Vector3(), second = new THREE.Vector3();
     for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      const safePosition=u.mesh.position.clone();
+      const u = units[i], pos = u.mesh.position, air = isAir(u), naval = isNaval(u);
+      const safeX = pos.x, safeY = pos.y, safeZ = pos.z;
       for (let j = i + 1; j < units.length; j++) {
-        const v = units[j];if(isAir(u)!==isAir(v)||isNaval(u)!==isNaval(v))continue;
-        const delta = u.mesh.position.clone().sub(v.mesh.position), min = u.radius + v.radius + .1;
-        const d = delta.length();
-        if (d < min) {
-          if (d < .001) delta.set(1, 0, 0); else delta.divideScalar(d);
-          const push = Math.min(.2, (min - d) * .5);
-          const up=u.mesh.position.clone().addScaledVector(delta,push),vp=v.mesh.position.clone().addScaledVector(delta,-push);
-          if(isAir(u)||!blocked(up.x,up.z,u.radius,isNaval(u)))u.mesh.position.copy(up);
-          if(isAir(v)||!blocked(vp.x,vp.z,v.radius,isNaval(v)))v.mesh.position.copy(vp);
+        const v = units[j];
+        if (air !== isAir(v) || naval !== isNaval(v)) continue;
+        const other = v.mesh.position, min = u.radius + v.radius + .1;
+        const squared = pos.distanceToSquared(other);
+        if (squared >= min * min) continue;
+        const d = Math.sqrt(squared);
+        if (d < .001) delta.set(1, 0, 0); else delta.subVectors(pos, other).divideScalar(d);
+        const push = Math.min(.2, (min - d) * .5);
+        first.copy(pos).addScaledVector(delta, push);
+        second.copy(other).addScaledVector(delta, -push);
+        if (air || !blocked(first.x, first.z, u.radius, naval)) pos.copy(first);
+        if (air || !blocked(second.x, second.z, v.radius, naval)) other.copy(second);
+      }
+      if (!air) {
+        for (const b of buildings) if (b.hp > 0) {
+          // Use the same building clearance as the pathfinder.
+          const center = b.mesh.position, min = b.radius + u.radius + .22;
+          const squared = pos.distanceToSquared(center);
+          if (squared >= min * min) continue;
+          if (squared < .001) delta.set(1, 0, 0); else delta.subVectors(pos, center).normalize();
+          pos.copy(center).addScaledVector(delta, min);
         }
+        for (const o of MAP.obstacles) {
+          const dx = pos.x - o.x, dz = pos.z - o.z, min = o.radius + u.radius + .22;
+          if (dx * dx + dz * dz >= min * min) continue;
+          const d = Math.hypot(dx, dz);
+          pos.x = o.x + (d ? dx / d : 1) * min;
+          pos.z = o.z + (d ? dz / d : 0) * min;
+        }
+        if (!terrainAllows(pos.x, pos.z, u.radius, naval)) pos.set(safeX, safeY, safeZ);
       }
-      for (const b of buildings) if (!isAir(u) && b.hp > 0) {
-        // Match the pathfinder's building clearance, including a small margin.
-        // Otherwise units can be pushed to a position from which no route starts.
-        const delta = u.mesh.position.clone().sub(b.mesh.position), min = b.radius + u.radius + .22;
-        if (delta.length() < min) { if (delta.lengthSq() < .001) delta.set(1, 0, 0); u.mesh.position.copy(b.mesh.position).addScaledVector(delta.normalize(), min); }
-      }
-      if(!isAir(u))for(const o of MAP.obstacles){const dx=u.mesh.position.x-o.x,dz=u.mesh.position.z-o.z,d=Math.hypot(dx,dz),min=o.radius+u.radius+.22;
-        if(d<min){u.mesh.position.x=o.x+(d?dx/d:1)*min;u.mesh.position.z=o.z+(d?dz/d:0)*min;}}
-      if(!isAir(u)&&!terrainAllows(u.mesh.position.x,u.mesh.position.z,u.radius,isNaval(u)))u.mesh.position.copy(safePosition);
-      u.mesh.position.x = THREE.MathUtils.clamp(u.mesh.position.x, -HALF_X + u.radius, HALF_X - u.radius);
-      u.mesh.position.z = THREE.MathUtils.clamp(u.mesh.position.z, -HALF_Z + u.radius, HALF_Z - u.radius);
+      pos.x = THREE.MathUtils.clamp(pos.x, -HALF_X + u.radius, HALF_X - u.radius);
+      pos.z = THREE.MathUtils.clamp(pos.z, -HALF_Z + u.radius, HALF_Z - u.radius);
     }
   }
 
@@ -1584,7 +1618,11 @@
     const refund=saleValue(b);spend(team,-refund);
     if(!net?.active)battleLog.event(elapsed,'structure-sold',{id:b.id,team,kind:b.kind,refund});
     // Selling is a removal, not a combat kill: no bounty or elimination event.
-    b.hp=0;b.repairing=false;b.mesh.visible=false;b.label.remove();b.selectionFrame?.remove();selected.delete(b);navVersion++;
+    b.hp = 0;
+    b.repairing = false;
+    removeActor(b);
+    buildings = buildings.filter(building => building !== b);
+    navVersion++;
     refreshFog();if(team===localTeam)announce(`${STRUCTURE[b.kind].name} sold. ${refund} credits refunded.`);updateUI();
   }
   function updateStructureRepair(b,dt) {
@@ -2077,10 +2115,16 @@
   const reach = (attacker, target) => stats(attacker).range + (isBuilding(target) ? target.radius * .65 : 0);
   function closestEnemy(e, range) {
     let best = range, result = null;
-    for (const other of living()) {
-      if (other.team === e.team || !canAttack(e,other) || !visibleTo(other,e.team)) continue;
-      const d = distance(e, other) - (isBuilding(other) ? other.radius * .65 : 0);
-      if (d < best) { best = d; result = other; }
+    const pos = e.mesh.position;
+    for (const group of [units, buildings]) for (const other of group) {
+      if (other.hp <= 0 || other.team === e.team) continue;
+      const padding = isBuilding(other) ? other.radius * .65 : 0;
+      const limit = best + padding;
+      if (limit <= 0) continue;
+      const dx = pos.x - other.mesh.position.x, dz = pos.z - other.mesh.position.z;
+      if (dx * dx + dz * dz > limit * limit) continue;
+      const d = Math.hypot(dx, dz) - padding;
+      if (d < best && canAttack(e, other) && visibleTo(other, e.team)) { best = d; result = other; }
     }
     return result;
   }
@@ -2112,14 +2156,24 @@
   }
   function destroy(e) {
     if(!net?.active)battleLog.event(elapsed,'entity-destroyed',{id:e.id,team:e.team,kind:e.kind,type:e.type,visibleToComputer:e.team==='enemy'||visibleTo(e,'enemy'),position:{x:e.mesh.position.x,z:e.mesh.position.z},value:stats(e).cost||600});
-    releaseUnitDamage(e);
-    explode(e.mesh.position, isBuilding(e) ? 3 : 1.8); e.mesh.visible = false; e.label.remove(); e.selectionFrame?.remove(); selected.delete(e);
-    units = units.filter(u => u.hp > 0); navVersion++;
+    explode(e.mesh.position, isBuilding(e) ? 3 : 1.8);
+    removeActor(e);
+    if (isBuilding(e)) {
+      buildings = buildings.filter(b => b.hp > 0);
+      // Only structures block the static navigation grid.
+      navVersion++;
+    } else {
+      units = units.filter(u => u.hp > 0);
+    }
     if (e.kind === 'base') {
       eliminated.push(e.team); queueFor(e.team).length=0;
       // Losing an HQ eliminates this army, but the remaining commanders keep playing.
-      for(const ally of living().filter(a=>a.team===e.team)){releaseUnitDamage(ally);ally.hp=0;ally.mesh.visible=false;ally.label.remove();ally.selectionFrame?.remove();selected.delete(ally);}
-      units=units.filter(u=>u.hp>0);
+      for (const ally of living()) if (ally.team === e.team) {
+        ally.hp = 0;
+        removeActor(ally);
+      }
+      units = units.filter(u => u.hp > 0);
+      buildings = buildings.filter(b => b.hp > 0);
       const survivors=matchTeams.filter(t=>!eliminated.includes(t));
       if(survivors.length<=1)winner=survivors[0]||'draw';
       outcome=winner?(winner===localTeam?'victory':'defeat'):'';
@@ -3373,10 +3427,8 @@
     window.FieldVoice?.reset();voiceEvents=[];nextVoiceId=1;lastVoiceId=0;attackAlertAt={};
     powerAlertState={};powerAlertClock=0;technology={};
     units.forEach(releaseUnitDamage);
-    const shared = new Set([boxGeometry, wheelGeometry, ringGeometry, selectionRingGeometry, burstGeometry, smokeGeometry, damageFlameGeometry]), disposed = new Set();
-    for (const root of [actors, deposits]) root.traverse(o => {
-      if (o.geometry && !shared.has(o.geometry) && !disposed.has(o.geometry)) { disposed.add(o.geometry); o.geometry.dispose(); }
-    });
+    disposeActorGeometry(actors);
+    disposeActorGeometry(deposits);
     weaponFX.clear(); motionFX.clear(); fxEvents=[]; nextFXId=1; lastVisualEvent=0;
     bursts.forEach(b => b.mesh.material.dispose()); actors.clear(); deposits.clear(); effects.clear(); $('labels').replaceChildren();
     units = []; buildings = []; fields = []; shells = []; bursts = []; markers = []; queue = []; selected.clear(); keys.clear(); controlGroups.clear(); pointer = null; finishPointer();
@@ -3689,7 +3741,10 @@
     paused = state.paused; elapsed = state.elapsed; seed = state.seed; winner = state.winner;
     if($('pause').getAttribute('aria-pressed')!==String(paused))updatePause();
     const byId = new Map(living().map(e => [e.id, e])), keep = new Set(state.entities.map(e => e.id));
-    for (const e of living()) if (!keep.has(e.id)) { releaseUnitDamage(e);e.hp = 0; e.mesh.visible = false; actors.remove(e.mesh); e.label.remove(); e.selectionFrame?.remove(); selected.delete(e); }
+    for (const e of byId.values()) if (!keep.has(e.id)) {
+      e.hp = 0;
+      removeActor(e);
+    }
     units = units.filter(e => keep.has(e.id)); buildings = buildings.filter(e => keep.has(e.id));
     for (const data of state.entities) {
       let e = byId.get(data.id), fresh = !e;
